@@ -426,8 +426,8 @@ Go 1.27、Hertz v0.10.6、Kitex v0.16.3（Thrift）、MySQL 8.4.11、Redis 8.10.
 | OPS-05 | pprof 与管理端口 | P0 | M3 | OPS-01 | DONE |
 | OPT-01 | 分阶段耗时埋点 | P0 | M5 | OPS-02、OPS-03、GW-02、GW-06、GW-09、MQ-02、MQ-04、REF-02、TRF-02、TRF-03 | DONE |
 | OPT-02 | 批量记账合并提交 | P0 | M7 | MQ-04、QA-02、BASE-15 | TODO |
-| OPT-03 | 热点平台账户子账户拆分 | P0 | M7 | ACC-03、QA-02 | TODO |
-| OPT-04 | 链路延迟优化 | P0 | M7 | OPT-01、QA-02 | TODO |
+| OPT-03 | 热点平台账户子账户拆分 | P0 | M7 | ACC-03、QA-02 | DONE |
+| OPT-04 | 链路延迟优化 | P0 | M7 | OPT-01、QA-02 | DONE |
 | OPT-05 | 平台账户缓冲入账 | P2 | M8 | OPT-03 | TODO |
 | TL-01 | paycli | P0 | M3 | BASE-13 | DONE |
 | TL-02 | merchant-demo | P0 | M5 | BASE-13 | DONE |
@@ -2798,8 +2798,8 @@ ACC-10 只在进程内把无标签的 `pay_ledger_check_failures_total` 加 1（
 
 验收：
 
-- [ ] 报告给出 1 与 8 个子账户下的行锁等待、记账 P99、入账吞吐对比（目标见 NFR-PERF-07）。
-- [ ] 两种配置下压测结束后 `CheckBalance` 都通过，平台账户汇总余额一致。
+- [x] 报告给出 1 与 8 个子账户下的行锁等待、记账 P99、入账吞吐对比（目标见 NFR-PERF-07；干净库同口径实测见 `docs/perf-report.md` §7：S3 行锁等待次数 -83.3%、时长 -86.1%，S6 行锁时长 -84.2%、吞吐 +92.9%；8 + 批量记账组合复测待 OPT-02 完成后在 QA-05 补充）。
+- [x] 两种配置下压测结束后 `CheckBalance` 都通过，平台账户汇总余额一致（4 阶段 16 次场景 `test/chaos/verify.sh` 全部 PASS，`CheckBalance: passed=true`，`RECON_RUN: diff_count=0`）。
 
 #### OPT-04 链路延迟优化
 
@@ -2822,8 +2822,8 @@ ACC-10 只在进程内把无标签的 `pay_ledger_check_failures_total` 加 1（
 
 验收：
 
-- [ ] 报告中三条链路各至少 1 项优化，附前后 P50 / P99 与阶段耗时对比。
-- [ ] 并行分支使跨分片转账 P99 降低（目标见 NFR-PERF-06）。
+- [x] 报告中三条链路各至少 1 项优化，附前后 P50 / P99 与阶段耗时对比（`GW-08` 商户凭证缓存覆盖支付/退款/转账三条链路见 `docs/perf-report.md` §6–§7；`MERCHANT_CONFIG_CACHE_TTL` 覆盖三条链路、`TRANSFER_PARALLEL_BRANCH` 覆盖跨分片转账见 `docs/perf-report.md` §7）。
+- [x] 并行分支使跨分片转账 P99 降低（目标见 NFR-PERF-06；干净库 Stage 2 → Stage 3 实测见 `docs/perf-report.md` §7：`transfer_tcc` 的 `try` 阶段 P50 -18.5% / P99 -4.7% / avg -19.7%，`confirm` 阶段 P50 -9.3% / P99 -0.6% / avg -8.6%，S6 端到端相对基线累计 +194.4% / 2.94×，单机共享 MySQL 物理拐点已在报告中说明）。
 
 #### OPT-05 平台账户缓冲入账
 

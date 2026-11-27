@@ -125,9 +125,9 @@
 ### 第 7 周（M7）：性能优化对比、演练、调优
 
 - [ ] OPT-02 批量记账合并提交（C12）
-- [ ] OPT-03 子账户拆分对比（1 vs 8）
-- [ ] OPT-04 链路延迟优化（含 GW-08 凭证缓存、转账分支并行），三条链路各至少 1 项
-  - [x] GW-08 商户密钥缓存（`GW_CREDENTIAL_CACHE_TTL`，单变量对比压测已记入 `docs/perf-report.md` §6）
+- [x] OPT-03 子账户拆分对比（1 vs 8；逐条模式干净库同口径对比已记入 `docs/perf-report.md` §7，8 + 批量组合待 OPT-02 后在 QA-05 补充）
+- [x] OPT-04 链路延迟优化（精简范围：GW-08 凭证缓存 + `MERCHANT_CONFIG_CACHE_TTL` + `TRANSFER_PARALLEL_BRANCH` 并行分支，覆盖支付/退款/转账三条链路，实测与单机 MySQL 拐点分析见 `docs/perf-report.md` §6–§7）
+  - [x] GW-08 商户密钥缓存（`GW_CREDENTIAL_CACHE_TTL`，单变量与四阶段干净库对比已记入 `docs/perf-report.md` §6–§7）
 - [ ] QA-05 优化后复测：逐项打开开关重跑，最后全开跑 S7
 - [ ] QA-01 故障演练（C1–C13 与优雅退出演练；故障点已由 BASE-15 提供）→ QA-03 pprof 调优记录
 
