@@ -87,3 +87,4 @@
 | REC-06 | 差错自动处理 | 对账 | `9bb68ab` | 2026-11-16 | [REC-06-auto-handle.md](REC-06-auto-handle.md) |
 | REC-08 | 对账报告 | 对账 | `8565580` | 2026-11-16 | [REC-08-recon-report.md](REC-08-recon-report.md) |
 | GW-07 | 管理接口（重放、核对、触发对账） | 基础设施 | `a04acff` | 2026-11-16 | [GW-07-admin-api.md](GW-07-admin-api.md) |
+| GW-08 | 商户密钥缓存 | 性能 | `ff476c5` | 2026-11-27 | [GW-08-credential-cache.md](GW-08-credential-cache.md) |
