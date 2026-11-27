@@ -18,7 +18,7 @@ type Credential struct {
 	Secret     []byte
 }
 
-// MerchantLookup 按 app_id 的原始字节取凭证。实现不得缓存。
+// MerchantLookup 按 app_id 的原始字节取凭证。
 type MerchantLookup interface {
 	Lookup(ctx context.Context, appID string) (Credential, error)
 }

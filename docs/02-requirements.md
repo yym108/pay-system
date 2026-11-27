@@ -409,7 +409,7 @@ Go 1.27、Hertz v0.10.6、Kitex v0.16.3（Thrift）、MySQL 8.4.11、Redis 8.10.
 | GW-05 | 商户限流（进程内） | P0 | M5 | GW-03 | DONE |
 | GW-06 | 渠道回调入口 | P0 | M3 | GW-01、PAY-04、CH-05、BASE-15 | DONE |
 | GW-07 | 管理接口（重放、核对、触发对账） | P0 | M6 | GW-01、MQ-05、ACC-10、ACC-11、REC-01 | DONE |
-| GW-08 | 商户密钥缓存 | P0 | M7 | GW-03、OPT-01、QA-02 | TODO |
+| GW-08 | 商户密钥缓存 | P0 | M7 | GW-03、OPT-01、QA-02 | DONE |
 | GW-09 | 商户 API 路由（退款与转账） | P0 | M4 | GW-01、GW-02、GW-06、TL-01、REF-01、REF-05、TRF-01、TRF-05 | DONE |
 | REC-01 | 对账批次与调度 | P0 | M6 | BASE-03 | DONE |
 | REC-02 | 账单下载与导入 | P0 | M6 | REC-01、CH-08 | DONE |
@@ -2418,8 +2418,10 @@ account 进程在现有生产者之外用同一组 broker 启动消费组 `accou
 
 验收：
 
-- [ ] 1000 个并发请求同一 app_id，只回源 1 次。
-- [ ] 压测报告给出开启前后三条链路网关阶段的 P99 对比。
+- [x] 1000 个并发请求同一 app_id，只回源 1 次。
+- [x] 压测报告给出开启前后三条链路网关阶段的 P99 对比。
+
+实现说明（2026-11-27）：`service/gateway/lookup_cache.go` 新增装饰器 `NewCachedLookup(inner, clk, ttl)` 并在 `cmd/gateway/main.go` 装配（`ttl <= 0` 直接返回 `inner` 零开销退回基线）；正向缓存 TTL 为 `ttl`（默认 60s）并深拷贝 `Secret` 切片；仅当回源返回 `errno.ErrMerchantInvalid` 时写入负缓存 `min(ttl, 10s)`，瞬时故障绝不缓存；并发未命中用 `singleflight.DoChan` + Double-Check 合并回源，回源使用 `context.WithTimeout(context.WithoutCancel(ctx), RPCTimeout("GetMerchantCredential"))`，确保首个调用者取消不影响同批其他等待者。单变量对比压测数据见 `docs/perf-report.md` §6。
 
 #### GW-09 商户 API 路由（退款与转账）
 

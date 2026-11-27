@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/yym108/pay-system/pkg/clock"
 	"github.com/yym108/pay-system/pkg/config"
@@ -37,7 +38,7 @@ func run(ctx context.Context, environ []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "write config: %v\n", werr)
 		return 1
 	}
-	if err = serve(ctx, stderr, cfg.RedisAddr, cfg.ChannelMockpayKey, cfg.AdminToken, cfg.RateLimitDefault, cfg.RateLimitOverrides, cfg.OTELExporterOTLPEndpoint); err != nil {
+	if err = serve(ctx, stderr, cfg.RedisAddr, cfg.ChannelMockpayKey, cfg.AdminToken, cfg.RateLimitDefault, cfg.RateLimitOverrides, cfg.CredentialCacheTTL, cfg.OTELExporterOTLPEndpoint); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s\n", err)
 		return 1
 	}
@@ -46,7 +47,7 @@ func run(ctx context.Context, environ []string, stdout, stderr io.Writer) int {
 
 // serve 先建客户端再听 :8080、:8090 和管理端口 :6060。ctx 已取消时直接返回，不绑定端口。
 // Redis 连不上也不在这里失败，否则渠道回调会一起起不来。
-func serve(ctx context.Context, logOut io.Writer, redisAddr, channelKey, adminToken string, limit config.RateLimit, overrides config.RateLimitOverrides, otelEndpoint string) error {
+func serve(ctx context.Context, logOut io.Writer, redisAddr, channelKey, adminToken string, limit config.RateLimit, overrides config.RateLimitOverrides, credCacheTTL time.Duration, otelEndpoint string) error {
 	if err := ctx.Err(); err != nil {
 		return nil
 	}
@@ -63,9 +64,10 @@ func serve(ctx context.Context, logOut io.Writer, redisAddr, channelKey, adminTo
 	store, ready, closer := gateway.OpenRedisNonce(redisAddr)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	clk := clock.Real{}
 	merchant := gateway.NewMerchant(
-		gateway.WithClock(clock.Real{}),
-		gateway.WithMerchantLookup(gateway.NewPaymentLookup(clients.Payment)),
+		gateway.WithClock(clk),
+		gateway.WithMerchantLookup(gateway.NewCachedLookup(gateway.NewPaymentLookup(clients.Payment), clk, credCacheTTL)),
 		gateway.WithPaymentAPI(clients.Payment),
 		gateway.WithAccountAPI(clients.Account),
 		gateway.WithChannelKey([]byte(channelKey)),
