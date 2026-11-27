@@ -88,3 +88,5 @@
 | REC-08 | 对账报告 | 对账 | `8565580` | 2026-11-16 | [REC-08-recon-report.md](REC-08-recon-report.md) |
 | GW-07 | 管理接口（重放、核对、触发对账） | 基础设施 | `a04acff` | 2026-11-16 | [GW-07-admin-api.md](GW-07-admin-api.md) |
 | GW-08 | 商户密钥缓存 | 性能 | `ff476c5` | 2026-11-27 | [GW-08-credential-cache.md](GW-08-credential-cache.md) |
+| OPT-03 | 热点平台账户子账户拆分 | 性能 | `a8be4d2` 等（见报告） | 2026-11-27 | [OPT-03-sub-accounts.md](OPT-03-sub-accounts.md) |
+| OPT-04 | 链路延迟优化 | 性能 | `ff476c5` / `8a0cf99` / `4ab4300` | 2026-11-27 | [OPT-04-parallel-tcc.md](OPT-04-parallel-tcc.md) |
