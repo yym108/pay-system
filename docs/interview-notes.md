@@ -367,3 +367,204 @@ Kafka 容器 `Stop` 再 `Start` 时，OrbStack 会改随机映射的宿主机端
   2. 网关无凭证缓存（`pay_create.gw_auth` P50 23.4ms 占比 30.6%）。
   3. 逐条记账导致 outbox 积压（S5 结束积压 100,801 条，`pay_settle.outbox_wait` 均值 158.7s）。
 - 在百万级累计流水/分录场景下还暴露了两个工程边界：全量 `CheckBalance` 超过当前 `account` 服务端固定 2s 超时（已规划 `fix/ACC-11` 改为 120s）；`recon` 下载导入 10 万+渠道账单在单个 `dbx.WithTx`（默认 3s）内超时回滚。
+
+
+---
+
+## 面试总览：12 个高频核心问题与代码/实测锚点
+
+> 本节对照 `PROJECT_GOALS.md` §9 的 12 个面试核心问题，汇总架构取舍、已核实的真实代码路径以及测试/压测实测数据，便于面试前快速串联成完整技术叙事。
+
+### 1. 为什么用复式记账，余额如何由流水推导和校验？
+
+- **核心原理**：单边加减余额在并发、重试或缺陷下无法自证“钱从哪来、到哪去”。复式记账要求每笔资金变动生成一张凭证（`ledger_txn`）及至少一借一贷两条分录（`ledger_entry`），且**单张凭证内借方合计 = 贷方合计**、**分录只追加不修改**。全系统遵守 12 条资金不变量（`docs/02-requirements.md` §2.5.3）：
+  - `CREDIT` 方向账户（如 `MERCHANT_SETTLE`、`FEE_INCOME`、`TRANSIT`）：`balance = SUM(CREDIT) - SUM(DEBIT)`；
+  - `DEBIT` 方向账户（如 `CHANNEL_RECEIVABLE`）：`balance = SUM(DEBIT) - SUM(CREDIT)`；
+  - 每个账户最后一条分录（按 `MAX(ledger_entry.id)` 取，而非 `created_at`）的 `balance_after` 必须等于当前 `account.balance`。
+- **代码锚点**：
+  - 通用记账引擎：`service/account/biz/post.go`（`Post`、`validatePost` 校验借贷平衡、`applyPost` 按 `account_id` 升序锁户后更新余额并批量插分录）；
+  - 支付复式入账：`service/account/biz/post_pay.go`（`PostPay` / `applyPostPay`，借 `CHANNEL_RECEIVABLE` 总额 `A`，贷 `MERCHANT_SETTLE` 净额 `A-F` + 贷 `FEE_INCOME` 手续费 `F`）；
+  - 全量余额核对：`service/account/biz/check.go`（`CheckBalance` 对双分片分别开启 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` + `START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT`，一次性校验余额、冻结额、`balance_after`、借贷试算平衡与跨分片在途守恒）。
+- **实测证据**：
+  - `ACC-03` 集成测试 1000 goroutine 并发扣同一账户无超扣，借贷平衡；
+  - `docs/perf-report.md` §2 在 64 万+ 累计分录、10.4 万+ 渠道流水数据集上 `CheckBalance(expect_quiescent=true)` 通过；§7 四阶段 16 次压测后 16/16 次 `CheckBalance` 全部 `passed=true`。
+
+---
+
+### 2. 幂等的三层设计：请求幂等键、状态机 CAS、唯一索引兜底
+
+- **核心原理**：单一层次防重总有漏洞（缓存会丢、先查后插会并发穿透），系统在网关、业务状态机、存储三层构建纵深防御：
+  1. **第一层（网关防重放 + 业务幂等键）**：网关对商户请求做 `±300s` 时间窗 + Redis 原子 `SET nonce_key 1 NX EX 600` 拦截重放；写接口强制携带商户外部单号（`out_trade_no`、`out_refund_no`、`out_transfer_no`），重复请求参数一致返回已有单据、参数不一致返回 `10006`。
+  2. **第二层（状态机 CAS）**：所有状态推进严格带前置状态条件 `WHERE <pk> AND status = 旧状态` 且 `version = version + 1`，影响行数为 0 时重读当前状态——同终态幂等成功，冲突终态拒绝并记录指标。
+  3. **第三层（数据库唯一索引兜底）**：订单表 `uk(merchant_id, out_*_no)`、凭证表 `ledger_txn.uk_biz(biz_type, biz_no)`、冻结表 `account_freeze.uk_biz(biz_type, biz_no)`、分支表 `transfer_branch.uk_transfer_role(transfer_no, role)`、渠道流水 `channel_txn.uk_biz_no`。
+- **工程踩坑细节**：MySQL InnoDB 中 `1062 Duplicate Entry` **不会中止当前事务**。在 `REF-01`（先占额度再插退款单）、`ACC-07` / `ACC-14` 中，必须把 `1062` 错误返回让 `dbx.WithTx` 先回滚当前事务，再在事务外重读赢者行；而在 `ACC-03` / `ACC-04` 记账与冻结中，先插凭证/冻结单占唯一键，遇 `1062` 尚未改余额，可在同事务内重读已有 `txn_no`/`freeze_no`。
+- **代码锚点**：
+  - 网关 Nonce：`service/gateway/nonce.go`（`redisNonce.Reserve`）；
+  - 订单与状态 CAS：`service/payment/biz/order_sql.go`、`refund_sql.go`、`transfer_sql.go`、`result.go`（`ApplyPayResult`）、`refund_result.go`（`ApplyRefundResult`）；
+  - 账务唯一键幂等：`service/account/biz/post.go`（`readDuplicate`）、`freeze.go`、`transfer.go`、`transfer_in.go`。
+- **实测证据**：`GW-06` 覆盖同一 `DUP_NOTIFY` 回调投递 10 次仅 1 次入账；`TRF-01` 覆盖并发重复建单仅赢者执行一次账户调用。
+
+---
+
+### 3. 乐观锁、条件更新、`SELECT ... FOR UPDATE` 的取舍
+
+- **选型原则**：根据**冲突频率**与**是否需要读出精确中间值**做分层取舍，而非一刀切：
+  1. **原子条件更新（优先用于单行余额/额度扣减与状态流转）**：不先查后改，直接把不变量写进 `WHERE`：
+     - 退款占额度：`UPDATE payment_order SET refunded_amount = refunded_amount + ? ... WHERE status = 'SUCCESS' AND refunded_amount + ? <= amount`（`service/payment/biz/refund_sql.go` `occupyRefundSQL`）；
+     - 冻结与扣款：`WHERE id = ? AND status = 'ACTIVE' AND balance - frozen_amount >= ?`（`service/account/biz/freeze.go`、`post.go` `updateBalance`）；
+     - 确认冻结扣款：`SET balance = balance + ?, frozen_amount = frozen_amount - ? WHERE id = ? AND frozen_amount >= ?`（`service/account/biz/post.go` `updateFrozenDebit`，全额冻结且停用商户也能确认）。
+     - **为什么不拿 `version` 做热点行乐观锁重试**：高并发下多事务读到同一 `version` 会导致大量重试风暴，状态机只用 `status = 旧状态` 做 CAS 校验，`version = version + 1` 用于版本审计。
+  2. **悲观行锁 `SELECT ... FOR UPDATE`（用于多行强一致与精确 `balance_after`）**：
+     - 复式记账 `Post` 必须写出每条分录准确的 `balance_after`，因此先按 **`account_id` 升序**排序（`service/account/biz/post.go` `sortEntries` + `lockAccount`）加行锁再更新，彻底杜绝 A→B 与 B→A 的 AB-BA 死锁；
+     - 确认/解冻/收款方确认（`service/account/biz/confirm.go`、`release.go`、`transfer_in.go`）固定顺序为**先锁冻结单/分支行，再按 `account_id` 升序锁账户**，与只锁账户的 `Post` 不构成循环等待；
+     - 渠道退款防超退（`service/channel_mock/biz/refund.go`）先 `FOR UPDATE` 锁原支付行再汇总非 `FAILED` 退款额。
+  3. **`FOR UPDATE SKIP LOCKED`（用于多实例后台任务抢占）**：`pkg/outbox/dispatch.go`（`claimSelectSQL`）、`service/payment/biz/query_compensate_sql.go`、`transfer_recover_sql.go`、`notify_send_sql.go`，多实例各领互不重叠的行，提交租约后在事务外执行 I/O。
+  4. **死锁/锁等待自动重试**：`pkg/dbx/tx.go`（`WithTx` / `WithTxTimeout`）捕获 MySQL `1213`（死锁）和 `1205`（锁等待超时）整事务退避重试，最多 4 次。
+- **实测证据**：`BASE-08` 交叉 `FOR UPDATE` 集成测试在 0.05s 内捕获 `1213` 并重试成功；`PAY-05` 变异测试去掉 `SKIP LOCKED` 后双实例重复查单 4 次立刻失败。
+
+---
+
+### 4. 热点账户方案：子账户拆分（已落地）与缓冲入账（演进取舍）
+
+- **痛点本质**：复式记账下，即使 100 个商户分散在 2 个分片，每笔支付/退款/跨分片转账仍必须更新平台对手方账户（`CHANNEL_RECEIVABLE`、`FEE_INCOME`、`TRANSIT`）。若每类平台账户只有 1 行（`sub_no=0`），所有并发事务会串行排队等同一把 InnoDB 行锁。
+- **已落地实现（`OPT-03` 静态子账户拆分）**：
+  - 预建子账户：`internal/seed/seed.go` 按 `PLATFORM_SUB_ACCOUNTS`（默认 `8`）在双分片各建 `3 × 8 = 24` 个平台子账户；
+  - 确定性路由：`pkg/shard/shard.go`（`Sub(bizNo, n)`）用 `crc32.ChecksumIEEE([]byte(bizNo)) % uint32(n)` 路由，保证同一单号重试命中同一子账户；
+  - 三处写入接入：`service/account/biz/post_pay.go`、`confirm.go`、`transfer_in.go`；
+  - 无截断汇总：`service/account/biz/get.go` 与 `check.go` 读取全部 `sub_no` 求和，配置调小时历史高位子账户余额不丢失。
+- **实测对比数据（`docs/perf-report.md` §7 Stage 1 `SUB=1` → Stage 2 `SUB=8`，干净库同口径控制变量）**：
+  - 路由均匀性：`pkg/shard` 10 万样本 8 桶最大偏差 **1.33%**（远低于 5% 验收线）；
+  - **S3 支付全链路**：`Innodb_row_lock_waits` `1,930 → 322`（**-83.3%**），行锁累计时长 `26,369 → 3,667 ms`（**-86.1%**），P99 `665.9 → 496.0 ms`（**-25.5%**），TPS `120.3 → 135.4`（**+12.6%**）；
+  - **S6 跨分片 TCC 转账**：行锁累计时长 `1,982,566 → 313,341 ms`（**-84.2%**），`confirm` 均耗时 `348.57 → 90.14 ms`（**-74.1%**），吞吐 `103.0 → 198.7 TPS`（**+92.9% 近翻倍**）。
+- **与缓冲入账（`OPT-05`）的取舍**：
+  - **缓冲入账做法**：交易事务只追加 `ledger_entry` 与一张 `account_balance_buffer` 增量表，不更新 `account` 主行；后台任务定期按账户汇总增量批量刷新 `account.balance`。
+  - **为什么暂不采用**：① 会让分录中的 `balance_after` 失去实时含义；② 余额查询、`CheckBalance` 与余额不足校验必须实时合并主表 + 未应用缓冲表，显著增加一致性与排障复杂度。8 个静态子账户已经消除 84%–86% 行锁等待且 100% 保持复式记账语义清晰，只有当单分片热点平台户突破万级 TPS、静态扩容 `N` 仍遇锁瓶颈时才演进到缓冲入账。
+
+---
+
+### 5. 批量记账：定位依据、设计机制与取舍（`OPT-02`）
+
+- **为什么需要批量记账（`QA-02` 实测依据）**：
+  - 在 `docs/perf-report.md` §2 & §3.3 的基线压测（`LEDGER_BATCH_ENABLED=false`）中，S5 结束时 `outbox` PENDING 积压达 **100,801 条**，S3 结束积压 **19,404 条**；`pay_settle` 链路的 `outbox_wait` 均值高达 **158.7 s**、`mq_wait` P99 达 **2.19 s**。逐条消费下每笔入账都要经历一次独立的 MySQL 事务提交与 redo log 刷盘，成为异步消费端吞吐上限。
+- **当前逐条基线锚点**：
+  - `service/account/consumer/ledger_single.go`（`account-ledger` 消费组订阅 `pay.payment.succeeded`、`pay.refund.succeeded`、`pay.refund.failed`，单条消息走 `PostPay`/`ConfirmFreeze`/`ReleaseFreeze`，提交成功后经 `ledger.after_commit` 故障点再返回 `nil`）；
+  - `pkg/mq/consumer.go`（按分区顺序处理，业务返回 `nil` 或永久错误写入 DLQ 后才提交 offset，避免消息丢失）。
+- **批量合并提交（`OPT-02`）的核心设计要点**：
+  1. **按分区批量拉取**：每个分区一次拉取最多 `LEDGER_BATCH_SIZE`（默认 100）条消息，且按 `merchant_id` 分片路由拆成 Shard 0 / Shard 1 两组（严守单事务单分片）。
+  2. **按分片合并提交**：先用 `SELECT biz_no FROM ledger_txn WHERE biz_type=? AND biz_no IN (...)` 预查跳过已入账消息；对剩余消息在单个分片事务内合并计算各账户总增量，按 `account_id` 升序加锁一次性更新余额并批量 `INSERT` 凭证与分录，将 100 次事务刷盘压缩为 1 次。
+  3. **冲突退化逐条**：批量事务若遇唯一索引冲突、余额异常或个别毒丸消息失败，立即回滚整批并**退化为逐条模式**，正常消息照常入账、永久错误的毒丸单条送 DLQ，绝不阻塞整条分区。
+  4. **Offset 提交时机**：必须等待**本批所有分片事务均 Commit 成功**后再提交该分区的最高 offset；若提交 offset 前进程被杀，重启后重复消费由预查 + `uk_biz` 唯一索引幂等吸收。
+
+---
+
+### 6. 为什么支付入账选本地消息表（Outbox），跨分片转账选 TCC，而不是 XA 或 Seata？
+
+| 方案 | 适用链路与落地位置 | 核心理由与取舍 |
+|---|---|---|
+| **本地消息表（Outbox）+ Kafka** | **支付入账、退款确认/解冻**<br/>`pkg/outbox/outbox.go`、`dispatch.go`、`service/account/consumer/ledger_single.go` | 支付成功后商户入账只“加钱”不会超扣，允许秒级最终一致；同库本地事务写订单 + Outbox 保证“订单成功与发消息原子绑定”，彻底解耦 `payment` 与 `account`，峰值可削峰填谷。 |
+| **业务层 TCC** | **跨分片转账**<br/>`service/payment/biz/transfer_tcc.go`、`service/account/biz/freeze.go`、`transfer_in.go` | 跨分片转账涉及“付款方扣钱 + 收款方加钱”，必须同步校验付款方可用余额（不能超扣）并确保两边要么都成功、要么都回滚。TCC 通过冻结/预留把长分布式事务拆成多个短本地单分片事务，锁只在单次本地事务内持有（毫秒级）。 |
+| **不选 MySQL XA** | — | XA 两阶段在 Prepare 到 Commit 期间数据库持续持有 InnoDB 行锁，在平台热点账户上会严重放大阻塞；协调者崩溃易遗留悬挂 XA 事务，恢复复杂。 |
+| **不选 Seata AT 类框架** | — | Seata AT 通过解析 SQL 生成前后镜像（`undo_log`）并争抢全局锁，高并发更新同一账户行时全局锁冲突率极高且反向回滚易被后续事务脏写阻塞；同时无法直观表达支付域的“冻结余额”与“在途账户”财务语义。 |
+
+---
+
+### 7. TCC 的空回滚、防悬挂、决议落盘、协调者崩溃恢复与同分片失败墓碑
+
+- **空回滚（Cancel 先于 Try 到达）**：Try 因网络抖动未到达分片，但协调者超时决定取消并下发 Cancel。
+  - 付款方（`service/account/biz/release.go`）：未查到冻结单时，直接插入一条 `status = 'RELEASED'` 的墓碑行占住 `uk_biz(biz_type, biz_no)`，返回成功。
+  - 收款方（`service/account/biz/transfer_in.go` `TransferInCancel`）：未查到 `PAYEE` 分支时，直接插入 `status = 'CANCELLED'` 的墓碑行占住 `uk_transfer_role(transfer_no, 'PAYEE')`（且不查账户是否存在）。
+- **防悬挂（迟到的 Try 在空回滚之后到达）**：
+  - 付款方（`service/account/biz/freeze.go`）：插入冻结单触发 `1062` 后同事务重读，发现状态已是 `RELEASED`，直接返回 `40004`（`ErrFreezeStatusConflict`），绝不冻结资金。
+  - 收款方（`service/account/biz/transfer_in.go` `TransferInTry`）：触发 `1062` 回滚后重读发现分支已是 `CANCELLED`，直接返回 `40004`，绝不预留入账。
+- **决议落盘（单一真相点）**：
+  - `service/payment/biz/transfer_sql.go`（`decideTransfer`）：两路 Try 全部返回后，协调者通过 CAS 把 `transfer_order` 从 `TRYING` 持久化为 **`CONFIRMING`** 或 **`CANCELLING`**（带 `fail_code`）。决议一旦落盘，后续无论崩溃多少次都只允许按既定决议单向推进，绝不反转。
+- **协调者崩溃恢复**：
+  - `service/payment/biz/transfer_recover.go` + `transfer_recover_sql.go`：后台任务用 `FOR UPDATE SKIP LOCKED` 扫描到期非终态记录（`TRYING`/`CONFIRMING`/`CANCELLING`）。
+  - 看到仍为 `TRYING`（说明决议尚未落盘，如 `transfer.after_try` 崩溃）：**不再重跑 Try**，直接 CAS 转 `CANCELLING`（`fail_code = TRY_TIMEOUT`）并执行 Cancel；若并发请求线程先提交了 `CONFIRMING`，恢复线程 CAS 影响 0 行后重读并顺势接手 Confirm。
+  - 看到 `CONFIRMING` / `CANCELLING`（如 `transfer.after_decision` / `transfer.after_payer_confirm` 崩溃）：幂等重放两端 Confirm / Cancel 直到落终态并写 Outbox。
+- **同分片转账的失败墓碑**：
+  - `service/account/biz/transfer.go`（`TransferLocal`）：事务 1 扣款遇余额不足 `40002` 回滚后，另开事务 2 写入 `transfer_branch(LOCAL, FAILED, INSUFFICIENT_BALANCE)` 墓碑。即使之后付款方充值成功，相同 `transfer_no` 重试仍确定性返回 `FAILED`，避免 `payment` 与 `account` 对同一单号得出相反结论。
+
+---
+
+### 8. 分片路由、“单事务单分片”约束与在途账户守恒核对
+
+- **分片路由**：
+  - 商户分片：`pkg/shard/shard.go`（`Of(merchantID)` 校验格式后按数字部分 `% 2` 路由，如 `M100001` → 分片 1、`M100002` → 分片 0）；`pkg/shard/context.go`（`WithShard` 将 `shard` 绑定到 `slog` 与 OTel span 属性）。
+  - 平台子账户：`pkg/shard/shard.go`（`Sub(bizNo, n)` 按 `crc32 % n` 确定性路由）。
+- **“一个事务只访问一个分片”的架构约束**：
+  - `service/account/dal/pool.go`（`Pools.ShardDB(shard)`）把 `pay_account_0` 与 `pay_account_1` 隔离为两个独立 `*sqlx.DB` 连接池；
+  - 所有账务写操作通过 `dbx.WithTx(ctx, shardDB, ...)` 开启事务，回调只拿到单一分片的 `*sqlx.Tx`，从接口与物理连接层强制杜绝跨分片本地事务；`Post` 若收到不属于本分片的 `account_id` 返回 `40003`。
+- **在途账户守恒核对（资金不变量 11 & 12）**：
+  - 跨分片转账成功时，付款分片 `ConfirmPayer` 借付款商户 / 贷本分片 `TRANSIT(+T)`，收款分片 `ConfirmPayee` 借本分片 `TRANSIT(-T)` / 贷收款商户；
+  - `service/account/biz/check.go`（`CheckBalance`）在 `expect_quiescent = true` 全量模式下，汇总两个分片全部 `TRANSIT` 子账户余额，严格断言 `SUM(TRANSIT_0) + SUM(TRANSIT_1) == 0`；
+  - `test/chaos/verify.sh` 进一步用 SQL 核验不变量 12：每笔 `SUCCESS` TCC 转账恰好对应 1 张 `TRANSFER_OUT` + 1 张 `TRANSFER_IN` 凭证，每笔 `FAILED` 转账为 0 张凭证。
+
+---
+
+### 9. 渠道回调重复、丢失、乱序分别怎么处理？
+
+1. **重复回调**：
+   - `service/gateway/callback.go` 校验渠道 HMAC-SHA256 签名与 `±300s` 时间窗后交由 `payment` 处理；
+   - `service/payment/biz/result.go`（`ApplyPayResult`）与 `refund_result.go`（`ApplyRefundResult`）用 CAS 推进 `channel_txn` 与订单状态并同事务写 `outbox`；重复回调命中已终态直接幂等返回 `SUCCESS` 给渠道，避免渠道无意义重试（`GW-06` 覆盖 `DUP_NOTIFY` 10 次只记账 1 次）。
+2. **回调丢失**：
+   - `service/payment/biz/query_compensate.go`（`RunQueryBatch`）定期通过 `FOR UPDATE SKIP LOCKED` 抢占到期的 `PROCESSING` 渠道流水，按 `QUERY_BACKOFF`（`10s,10s,30s,1m,2m,5m,10m,30m`）退避主动调渠道查单，拿到终态后走与回调完全相同的 `ApplyPayResult`/`ApplyRefundResult` 推进；
+   - `service/payment/biz/sync_channel.go`（`SyncChannelTxn`）支持对账差错自动修复时按单号立即同步渠道终态。
+3. **回调乱序与终态冲突**：
+   - **支付终态冲突**：例如超时关单已将订单 CAS 为 `CLOSED`，随后迟到的渠道 `SUCCESS` 回调到达——`ApplyPayResult` CAS 影响 0 行、重读见终态不一致，**绝不覆盖本地终态**，累加冲突计数（`callbackConflicts`）并打 `ERROR` 日志，同时给渠道回 `SUCCESS` 止住重试，交由对账与渠道核查处理；
+   - **退款并发乱序**：`service/payment/biz/refund_result.go` **按本次结果的意图选分支，而不是按库中读到的状态选分支**——后台 `REF-04` 发出的 `REFUND_TIMEOUT` 只允许 CAS `INIT → FAILED`，若此时正常请求 `REF-02` 已推进 `PROCESSING` 并提交渠道，CAS 影响 0 行直接退出，彻底避免误杀已提交渠道的退款造成资损。
+
+---
+
+### 10. 分阶段耗时如何定位瓶颈，每项优化如何单独证明有效？
+
+- **定位机制（`OPT-01` 分阶段埋点）**：
+  - `pkg/obs/stage.go` 维护 `pay_stage_duration_seconds` 直方图（标签 `chain` / `stage`）以及 `AuthWatch`（精确剔除下游 RPC 时间统计 `gw_auth`）、`HoldWait`（测量 `outbox_wait`）、`ObserveMQWait`（基于 Kafka header 生产时间戳测 `mq_wait`）；
+  - 压测脚本 `test/load/run.sh` 结束后由 `test/load/collect_metrics.py` 自动从 `gateway(:6060)`、`payment(:6061)`、`account(:6062)` 拉取 `/metrics` 汇总各阶段 P50 / P99 / avg 与耗时占比。
+  - 在 `QA-02` 全关基线中，直方图直接把三大瓶颈量化出来：S6 `confirm` 占 **81.9%**（热点行锁）、`pay_create` `gw_auth` 占 **30.6%**（网关无凭证缓存）、`pay_settle` `outbox_wait` 占 **99.8%**（逐条记账积压）。
+- **控制变量证明（四阶段干净库同口径对比，`docs/perf-report.md` §7）**：
+  - **为什么必须清库重建**：先前的脏库单开关测试（§6）因累计数十万行超过 `256M` Buffer Pool 引入刷脏噪声；改为每阶段前 `docker compose down -v` 重建库表后，每步的边际贡献清晰可量化：
+
+| 阶段 | 新增开关 | S1 QPS | S2 QPS | S3 TPS / 行锁时长 | S6 TPS / P99 / `confirm` avg |
+|---|---|---:|---:|---:|---:|
+| Stage 0 | 基线全关 | 687.6 | 803.4 | 97.8 / 25.1 s | 68.1 / 955.7 ms / 516.18 ms |
+| Stage 1 | `+GW-08` (`GW_CREDENTIAL_CACHE_TTL=60s`) | 885.5 (+28.8%) | 1,232.5 (+53.4%) | 120.3 (+23.0%) / 26.4 s | 103.0 (+51.2%) / 651.7 ms / 348.57 ms |
+| Stage 2 | `+OPT-03` (`PLATFORM_SUB_ACCOUNTS=8`) | 1,044.3 (+51.9%) | 1,460.4 (+81.8%) | **135.4** (+38.4%) / **3.7 s (-86.1%)** | 198.7 (+92.9% 环比) / **348.0 ms** / 90.14 ms |
+| Stage 3 | `+OPT-04` (`TRANSFER_PARALLEL_BRANCH=true` + 配置缓存 60s) | **1,054.1 (+53.3%)** | **1,479.7 (+84.2%)** | 130.7 (+33.6%) / **3.4 s (-87.1%)** | **200.5 (2.94× / +194.4%)** / **366.8 ms (-61.6%)** / **82.43 ms (-84.0%)** |
+
+- **单机共享 MySQL 拐点归因（面试加分点）**：Stage 3 打开并行分支后，`transfer_tcc` 单笔 `try` 均耗时降 **19.7%**、`confirm` 均耗时降 **8.6%**，但总 TPS 仅微涨 +0.9% 且行锁等待时长从 `313.3 s` 回升至 `640.2 s`——因为本地两分片共处同一 MySQL 容器，并行分支把同机活跃写事务数从 40 翻倍至 80，同机 CPU 与锁队列抵消了网络 RTT 节省；生产拆分为独立物理分库后该拐点消失，吞吐可线性释放。
+
+---
+
+### 11. 对账发现差错后的自动处理，以及真实生产系统的人工介入与跨日问题
+
+- **系统已实现的双维度对账与自动修复**：
+  - **外部对账（`REC-02/03`）**：`service/recon/biz/downloader.go` 下载导入渠道账单，`external_recon.go` 按单号比对 `recon_channel_bill` 与只读 `pay_payment.channel_txn`，识别 4 类外部差错：`LOCAL_MISSING`（渠道有本地无，长款）、`CHANNEL_MISSING`（本地有渠道无，短款）、`AMOUNT_MISMATCH`（金额不符）、`STATUS_MISMATCH`（状态不符）。
+  - **内部对账（`REC-05`）**：`service/recon/biz/internal_recon.go` 跨只读 DSN 核对 `payment_order`/`refund_order`/`transfer_order` 与两个账户分片的 `ledger_txn`，识别 `LEDGER_MISSING`（入账缺失）与 `TRANSFER_MISMATCH`（转账凭证违背不变量 12）。
+  - **自动处理（`REC-06` `service/recon/biz/auto_handle.go`）**：
+    - `STATUS_MISMATCH`（本地为 `PROCESSING`）→ RPC 调 `payment.SyncChannelTxn`（`PAY-09` `service/payment/biz/sync_channel.go`）查渠道并推进终态，成功则 CAS 标记 `RESOLVED`；
+    - `CHANNEL_MISSING` → 调 `SyncChannelTxn` 复核：若渠道查单确认为 `SUCCESS` 标 `IGNORED`（账单遗漏），否则写 `channel_status`、记严重不一致告警与指标并停止重试；
+    - `LEDGER_MISSING` → RPC 调 `payment.ReplayEvent`（`MQ-05` `service/payment/biz/replay.go`）重放 `payment.succeeded`/`refund.succeeded`，并在 **`[D-8, D-2]` 跨批次复核窗口**内复查双分片 `ledger_txn`，补齐后自动 `RESOLVED`；
+    - `LOCAL_MISSING`、`AMOUNT_MISMATCH`、`TRANSFER_MISMATCH` 打 `ERROR` 日志留待人工处理。
+- **真实生产系统的演进要点**：
+  1. **跨日切日账单问题**：D 日 23:59:59 本地已 `SUCCESS`，但渠道在 D+1 日 00:00:01 清算进 D+1 账单，D 日对账会报假性 `CHANNEL_MISSING`，D+1 日会报假性 `LOCAL_MISSING`。生产通常采用**三日滑动缓冲池（挂账缓冲）**：D 日短款暂不告警而挂入“待核销池”，D+1 账单到达后自动与池中记录冲销，超过 T+2 仍未核销才升级为真差错。
+  2. **人工介入与调账规范**：涉及真长短款、金额不符或终态冲突（本地 `CLOSED` 但渠道 `SUCCESS`），严禁手工 `UPDATE` 账户余额；需通过财务运营工单进入双人复核审批，挂入专用“待查长短款过渡户”，最终通过**原路退款、补单入账或红字冲正凭证**完成资金平账并留痕审计。
+
+---
+
+### 12. Go 工程实战：Context 取消隔离、并发控制、优雅退出、签名安全与 pprof
+
+1. **`context` 超时传递与 `WithoutCancel` 取消隔离**：
+   - `service/gateway/lookup_cache.go`（`GW-08`）：`singleflight.DoChan` 回调内用 `context.WithTimeout(context.WithoutCancel(ctx), RPCTimeout("GetMerchantCredential"))`，外层 `select` 监听各自 `<-ctx.Done()`。首个客户端断连可立刻返回 `context.Canceled`，但共享回源既继承 trace 上下文又不会被连带取消，保护同批其余 999 个等待者。
+   - `service/payment/biz/query_compensate.go`（`runQueryTask`）：进程优雅退出时批次 `ctx` 立即取消以停止派生新任务，但已启动的单条查单补偿任务使用 `context.WithTimeout(context.WithoutCancel(ctx), 10s)`，确保已发出的外部关单/退款重提能够完整写库。
+2. **`singleflight.DoChan` 与防御性拷贝**：
+   - `service/gateway/lookup_cache.go` 在读写锁快路径 + `DoChan` 双检（Double-Check）下，1000 并发请求同一 `app_id` 只触发 1 次回源（`TestCachedLookupSingleflight1000Concurrent` `-race`）；返回 `Credential.Secret` 前强制深拷贝，防止调用方修改切片污染缓存；仅对确定性 `ErrMerchantInvalid` 做 10s 负缓存，瞬时故障绝不缓存。
+3. **带取消感知的信号量 & 无取消 `errgroup.Group`**：
+   - `service/payment/biz/query_compensate.go`（`dispatchQueries`）与 `timeout_close.go` 使用 `slots := make(chan struct{}, N)` + `select { case <-ctx.Done(): ... case slots <- struct{}{}: }` 控制并发度，避免 `errgroup.SetLimit` 在槽满阻塞时无法感知取消而多启动任务；
+   - `service/payment/biz/transfer_tcc.go`（`runBranches`）特意使用裸 `errgroup.Group`（而非 `errgroup.WithContext`），确保跨分片 TCC 一方 Try 失败时不会中途取消兄弟分支，避免制造未知悬挂状态。
+4. **goroutine 泄漏防护与优雅退出**：
+   - `pkg/server/server.go` 统一独占 `SIGINT`/`SIGTERM` 信号处理，退出时按序执行：`Group.Stop(10s 排空)` → `Flusher`（Kafka Producer Flush）→ `Closer`（DB/Redis 连接池关闭），避免多个组件各自 `signal.Notify` 抢信号；
+   - `service/payment/job/loop.go`（`Loop`）保证同一任务单时刻只跑 1 个批次，`runOnce` 用 `defer recover()` 捕获 panic 并累加计数且不打印可能含敏感业务数据的 panic 原值；所有后台循环退出时 `wg.Wait()` 回收全部工作协程。
+5. **`HMAC-SHA256` 常量时间比对与 `pprof` 优化思路**：
+   - `pkg/sign/sign.go`：拼接串前先拒绝含换行符的字段防头注入；先严格校验签名长度（44 字符标准带填充 base64、解码后恰好 32 字节），再用 `hmac.Equal` 做常量时间比对防侧信道计时攻击（单测源码扫描断言无 `bytes.Equal`/`==`）；
+   - `pprof` 采样与调优切入点：`pkg/server/server.go` 在 `:606x` 运维端口暴露 `/debug/pprof/`，并将写超时专门放宽至 45 秒以支持 30 秒 CPU profile 采样；基准测试 `BenchmarkVerifyRequest`（1KB body，Apple M5）实测 `1.5µs/op`、`808 B/op`、`17 allocs/op`，通过 `pprof alloc_objects` 已定位 `io.WriteString`（39%）与 `hmac.New`（31%）为主要分配源，高 QPS 场景下可通过 `sync.Pool` 复用 `hash.Hash` 与预分配 canonical buffer 进一步压降 GC 压力。

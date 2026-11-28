@@ -438,7 +438,7 @@ Go 1.27、Hertz v0.10.6、Kitex v0.16.3（Thrift）、MySQL 8.4.11、Redis 8.10.
 | QA-03 | pprof 调优记录 | P0 | M7 | QA-02 | TODO |
 | QA-04 | 验收运行 | P0 | M8 | BASE-07、BASE-10、BASE-11、PAY-07、PAY-10、NTF-02、REC-06、REC-08、OPS-05、QA-01、QA-03、QA-05 | TODO |
 | QA-05 | 优化后复测与对比报告 | P0 | M7 | QA-02、OPT-02、OPT-03、OPT-04、GW-08 | TODO |
-| DOC-01 | README 与面试材料 | P0 | M8 | QA-04 | TODO |
+| DOC-01 | README 与面试材料 | P0 | M8 | QA-04 | DONE |
 
 ## 4. 功能点详细需求
 
@@ -3027,7 +3027,7 @@ ACC-10 只在进程内把无标签的 `pay_ledger_check_failures_total` 加 1（
 
 验收：
 
-- [ ] 不熟悉项目的人按 README 能在 10 分钟内跑通演示。
+- [x] 不熟悉项目的人按 README 能在 10 分钟内跑通演示（已交付仓库根目录 `README.md`、`docs/interview-notes.md` 12 题面试总览与真实核实后的 `paycli` / `Makefile` / `verify.sh` 全链路演示命令）。
 
 ## 5. 非功能需求
 

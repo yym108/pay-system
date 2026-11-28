@@ -138,7 +138,7 @@
 - [ ] MQ-06 outbox 清理（P1）、TL-03 演示脚本（P1）、TL-04 OpenAPI（P1）、ACC-08 冲正（P1）
 - [ ] OPT-05 缓冲入账（P2，仅在 P0、P1 全部完成且 OPT-03 后行锁仍是瓶颈时）
 - [ ] QA-04 验收运行（A1、A10 及 A1–A12 复核）
-- [ ] DOC-01 README 与面试材料（三条链路的数据交互、一致性设计、性能对比）
+- [x] DOC-01 README 与面试材料（已交付根目录 `README.md`、`docs/interview-notes.md` 12 题面试总览与本功能点报告）
 
 ## 3. 风险与应对
 
