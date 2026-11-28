@@ -5,7 +5,7 @@ description: pay-system 功能点编码流程。实现、修改、测试任何�
 
 # pay-system 功能点编码流程
 
-执行角色：主代理 `lead` 只做编排、核验和 Git，不写代码；本流程的编码部分（§1–§9、§11 的报告编写）由 `coder` 子代理执行。`coder` 遇到“告诉用户”“等用户确认”“向用户汇报”时，把内容写进最终回复交给 `lead` 转达；§10 的提交与推送由 `lead` 执行。定义见 `.opencode/agents/`。
+执行角色：主代理 `lead` 可直接完成编码、测试、核验、报告与 Git，也可按需将功能点实现与报告编写派发给 `coder` 子代理（`coder` 不执行 Git 写操作，由 `lead` 统一核验与提交）。定义见 `.opencode/agents/`。
 
 一次只推进一个功能点。下文的“需求”指 `docs/02-requirements.md`，“约定”指 `docs/03-conventions.md`，“接口”指 `docs/05-api.md`，“表结构”指 `docs/database.md`。路径均相对仓库根目录。
 

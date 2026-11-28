@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  // 主代理只编排，代码由 coder 子代理编写（见 .opencode/agents/）
+  // 主代理可直接读写代码与文档，也可按需派发子代理协作（见 .opencode/agents/）
   "default_agent": "lead",
   "agents": {
     // 内置子代理也统一使用 Claude Opus 5.5（acompat 是全局配置中 A/ 的别名，模型配置不接受带斜杠的提供方 ID）
