@@ -20,22 +20,19 @@
 系统拆分为 5 个核心业务服务 + 1 个商户演示服务，采用**端口职责隔离**、**分库最小权限账号**与**单事务单分片**约束：
 
 ```mermaid
-flowchart TD
-    Client["商户客户端 / paycli"] -->|"签名请求"| GW["gateway (:8080 / :8090)<br/>验签 · 限流 · Nonce · 凭证缓存"]
+flowchart LR
+    Client["商户 / paycli"] --> GW["gateway :8080<br/>验签 · 限流 · 凭证缓存"]
+    GW --> REDIS[("Redis<br/>Nonce 防重放")]
+    GW -->|"Kitex RPC"| PAY["payment :8881<br/>订单 · 退款 · TCC 协调"]
 
-    GW -->|"Nonce 校验"| REDIS[("Redis<br/>Nonce 防重放")]
-    GW -->|"Kitex RPC"| PAY["payment (:8881)<br/>支付 · 退款 · TCC 协调者"]
+    PAY --> DB_PAY[("MySQL<br/>pay_payment")]
+    PAY -->|"Outbox"| KAFKA[("Kafka")] -->|"异步入账"| ACC["account :8882<br/>双分片复式记账"]
+    PAY -->|"同步冻结 / TCC"| ACC
+    ACC --> DB_ACC[("MySQL<br/>pay_account_0 / 1")]
 
-    PAY -->|"Outbox 投递"| KAFKA[("Kafka<br/>入账 / 通知事件")]
-    KAFKA -->|"异步入账"| ACC["account (:8882)<br/>双分片复式记账 · 冻结 · 核对"]
-    PAY -->|"同步冻结 / TCC 分支"| ACC
-
-    PAY --> DB_PAY[("MySQL: pay_payment")]
-    ACC --> DB_ACC[("MySQL: pay_account_0 / 1<br/>merchant_id % 2")]
-
-    PAY <-->|"受理 / 查单 / 退款"| CH["channel-mock (:9080)<br/>模拟渠道与账单"]
-    REC["recon (:8883)<br/>内外对账 · 差错自动修复"] -.->|"下载账单"| CH
-    REC --> DB_REC[("MySQL: pay_recon")]
+    PAY <-->|"受理 / 查单 / 退款"| CH["channel-mock :9080<br/>模拟渠道"]
+    CH -.->|"每日账单"| REC["recon :8883<br/>内外对账"]
+    REC --> DB_REC[("MySQL<br/>pay_recon")]
 ```
 
 > 注：全服务统一暴露 `:606x` 运维端口接入 Prometheus / Jaeger；`gateway :8090` 管理口路由至三服务；`recon` 只读核对 `pay_payment` 与双账户分片；异步通知发往 `merchant-demo (:9100)`。
@@ -80,31 +77,21 @@ sequenceDiagram
     participant S1 as account（收款方分片）
 
     C->>C: 创建 transfer_order (TRYING)
-    Note over C,S1: Phase 1：Try（支持 errgroup 并行，互不取消兄弟调用）
-    par
-        C->>S0: Freeze(TRANSFER, transfer_no, 付款方)
-    and
-        C->>S1: TryPayee(transfer_no, 收款方, 预留分支 TRIED)
-    end
+    Note over C,S1: Phase 1：Try（OPT-04 支持两分支并行）
+    C->>S0: Freeze(TRANSFER, 付款方冻结 T)
+    C->>S1: TransferInTry(收款方预留 TRIED)
     S0-->>C: FROZEN / 余额不足
     S1-->>C: TRIED / 账户异常
 
     C->>C: 决议落盘 CAS：TRYING → CONFIRMING 或 CANCELLING
 
-    Note over C,S1: Phase 2：Confirm（全部 Try 成功）或 Cancel（任一失败/超时）
-    alt 决议为 CONFIRMING
-        par
-            C->>S0: ConfirmPayer：借付款方 / 贷 TRANSIT (+T)
-        and
-            C->>S1: ConfirmPayee：借 TRANSIT (-T) / 贷收款方
-        end
+    alt 决议为 CONFIRMING（两分支并行确认）
+        C->>S0: ConfirmFreeze：借付款方 / 贷 TRANSIT (+T)
+        C->>S1: TransferInConfirm：借 TRANSIT (-T) / 贷收款方
         C->>C: 终态落盘 CAS：CONFIRMING → SUCCESS + 写 Outbox
-    else 决议为 CANCELLING
-        par
-            C->>S0: ReleaseFreeze（无冻结则写 RELEASED 空回滚墓碑）
-        and
-            C->>S1: CancelPayee（无分支则写 CANCELLED 空回滚墓碑）
-        end
+    else 决议为 CANCELLING（两分支并行取消）
+        C->>S0: ReleaseFreeze（未冻结则写 RELEASED 空回滚墓碑）
+        C->>S1: TransferInCancel（未预留则写 CANCELLED 空回滚墓碑）
         C->>C: 终态落盘 CAS：CANCELLING → FAILED + 写 Outbox
     end
 ```
