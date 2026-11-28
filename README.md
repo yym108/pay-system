@@ -21,17 +21,18 @@
 
 ```mermaid
 flowchart LR
-    Client["商户 / paycli"] --> GW["gateway :8080<br/>验签 · 限流 · 凭证缓存"]
+    Client["商户 / paycli"] --> GW["gateway :8080 / :8090<br/>验签 · 限流 · 凭证缓存"]
     GW --> REDIS[("Redis<br/>Nonce 防重放")]
     GW -->|"Kitex RPC"| PAY["payment :8881<br/>订单 · 退款 · TCC 协调"]
+    GW -.->|"管理触发"| REC["recon :8883<br/>内外对账"]
 
     PAY --> DB_PAY[("MySQL<br/>pay_payment")]
     PAY -->|"Outbox"| KAFKA[("Kafka")] -->|"异步入账"| ACC["account :8882<br/>双分片复式记账"]
     PAY -->|"同步冻结 / TCC"| ACC
     ACC --> DB_ACC[("MySQL<br/>pay_account_0 / 1")]
 
-    PAY <-->|"受理 / 查单 / 退款"| CH["channel-mock :9080<br/>模拟渠道"]
-    CH -.->|"每日账单"| REC["recon :8883<br/>内外对账"]
+    PAY <-->|"受理 / 回调"| CH["channel-mock :9080<br/>模拟渠道"]
+    REC -->|"拉取账单"| CH
     REC --> DB_REC[("MySQL<br/>pay_recon")]
 ```
 
