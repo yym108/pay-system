@@ -20,67 +20,25 @@
 系统拆分为 5 个核心业务服务 + 1 个商户演示服务，采用**端口职责隔离**、**分库最小权限账号**与**单事务单分片**约束：
 
 ```mermaid
-flowchart TB
-    Client["商户客户端 / paycli"]
+flowchart TD
+    Client["商户客户端 / paycli"] -->|"签名请求"| GW["gateway (:8080 / :8090)<br/>验签 · 限流 · Nonce · 凭证缓存"]
 
-    subgraph GW["gateway（三端口隔离）"]
-        GW_M["商户与回调端口 :8080<br/>HMAC-SHA256 验签 · Nonce · 限流 · 凭证缓存"]
-        GW_A["管理端口 127.0.0.1:8090<br/>Admin Token · 审计日志"]
-        GW_O["运维端口 :6060<br/>/healthz · /readyz · /metrics · pprof"]
-    end
+    GW -->|"Nonce 校验"| REDIS[("Redis<br/>Nonce 防重放")]
+    GW -->|"Kitex RPC"| PAY["payment (:8881)<br/>支付 · 退款 · TCC 协调者"]
 
-    subgraph CORE["核心微服务（Kitex Thrift + TTHeader）"]
-        PAY["payment (:8881 / :6061)<br/>支付 · 退款 · 转账(TCC 协调者)<br/>查单补偿 · 超时关单 · 恢复任务 · Outbox 投递 · 商户通知"]
-        ACC["account (:8882 / :6062)<br/>分片路由 · 复式记账 · 冻结/解冻<br/>同分片转账 · TCC 分支 · Kafka 消费 · 余额核对"]
-        REC["recon (:8883 / :6063)<br/>渠道账单导入 · 外部对账<br/>内部双分片对账 · 差错自动修复"]
-    end
+    PAY -->|"Outbox 投递"| KAFKA[("Kafka<br/>入账 / 通知事件")]
+    KAFKA -->|"异步入账"| ACC["account (:8882)<br/>双分片复式记账 · 冻结 · 核对"]
+    PAY -->|"同步冻结 / TCC 分支"| ACC
 
-    subgraph EXT["外部模拟与演示"]
-        CH["channel-mock (:9080 / :6064)<br/>渠道受理 · 自动完成 · 异步回调 · 账单与故障注入"]
-        MD["merchant-demo (:9100)<br/>商户异步通知验签接收端"]
-    end
+    PAY --> DB_PAY[("MySQL: pay_payment")]
+    ACC --> DB_ACC[("MySQL: pay_account_0 / 1<br/>merchant_id % 2")]
 
-    subgraph INFRA["数据与中间件"]
-        REDIS[("Redis 8.10.2 :6379<br/>Nonce 原子防重放")]
-        KAFKA[("Kafka 4.3.1 :9092/:9094<br/>pay.payment/refund/transfer.*")]
-        DB_PAY[("MySQL pay_payment<br/>订单 · 渠道流水 · Outbox · 通知")]
-        DB_A0[("MySQL pay_account_0<br/>分片 0 账户 · 冻结 · 分支 · 凭证/分录")]
-        DB_A1[("MySQL pay_account_1<br/>分片 1 账户 · 冻结 · 分支 · 凭证/分录")]
-        DB_REC[("MySQL pay_recon<br/>对账批次 · 账单 · 差错")]
-        DB_CH[("MySQL pay_channel_mock<br/>模拟渠道流水")]
-        OBS["Jaeger :16686 / :4317<br/>Prometheus :9090"]
-    end
-
-    Client -->|"HTTPS/HTTP 签名请求"| GW_M
-    Client -->|"管理命令"| GW_A
-    GW_M -->|"SET NX EX 600"| REDIS
-    GW_M -->|"Kitex RPC"| PAY
-    GW_M -->|"查余额 RPC"| ACC
-    GW_A -->|"重放 / 核对 / 触发对账"| PAY
-    GW_A --> ACC
-    GW_A --> REC
-
-    PAY -->|"单库事务 + Outbox"| DB_PAY
-    PAY -->|"同步冻结 / 转账分支 RPC"| ACC
-    PAY -->|"渠道受理 / 查单 / 关单 / 退款"| CH
-    CH -->|"异步回调 /callback/mockpay"| GW_M
-    PAY -->|"Outbox 投递"| KAFKA
-    KAFKA -->|"account-ledger 消费组"| ACC
-    KAFKA -->|"payment-notify 消费组"| PAY
-    PAY -->|"签名 HTTP 通知"| MD
-
-    ACC -->|"merchant_id % 2 == 0"| DB_A0
-    ACC -->|"merchant_id % 2 == 1"| DB_A1
-    CH --> DB_CH
-    REC --> DB_REC
-    REC -.->|"只读 DSN"| DB_PAY
-    REC -.->|"只读 DSN"| DB_A0
-    REC -.->|"只读 DSN"| DB_A1
-    REC -->|"下载账单"| CH
-    REC -->|"SyncChannelTxn / ReplayEvent"| PAY
-    GW_O -.-> OBS
-    CORE -.-> OBS
+    PAY <-->|"受理 / 查单 / 退款"| CH["channel-mock (:9080)<br/>模拟渠道与账单"]
+    REC["recon (:8883)<br/>内外对账 · 差错自动修复"] -.->|"下载账单"| CH
+    REC --> DB_REC[("MySQL: pay_recon")]
 ```
+
+> 注：全服务统一暴露 `:606x` 运维端口接入 Prometheus / Jaeger；`gateway :8090` 管理口路由至三服务；`recon` 只读核对 `pay_payment` 与双账户分片；异步通知发往 `merchant-demo (:9100)`。
 
 | 服务 | 业务端口 | 管理 / 运维端口 | 职责边界 |
 |---|---:|---:|---|
