@@ -1,7 +1,7 @@
 # pay-system
 
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go)](go.mod)
-[![CloudWeGo](https://img.shields.io/badge/CloudWeGo-Hertz%20%7C%20Kitex-326CE5)](docs/01-tech-decisions.md)
+[![CloudWeGo](https://img.shields.io/badge/CloudWeGo-Hertz%20%7C%20Kitex-326CE5)](go.mod)
 [![MySQL](https://img.shields.io/badge/MySQL-8.4.11%20(2%20Shards)-4479A1?logo=mysql)](docs/database.md)
 [![Kafka](https://img.shields.io/badge/Kafka-4.3.1%20KRaft-231F20?logo=apachekafka)](deploy/docker-compose.yml)
 
@@ -327,7 +327,7 @@ pay-system/
 ├── test/
 │   ├── load/              # k6 压测脚本（S1–S7）、调度脚本（run.sh）与直方图汇总（collect_metrics.py）
 │   └── chaos/             # 资金与状态一致性核验脚本（verify.sh）及测试
-└── docs/                  # 架构决策、需求规格、全局约定、接口、流程图、表结构、压测报告、面试笔记与逐功能点报告
+└── docs/                  # 核心工程文档：接口规范、表结构与压测性能演进报告
 ```
 
 ---
@@ -336,15 +336,9 @@ pay-system/
 
 | 文档 | 内容 |
 |---|---|
-| [docs/01-tech-decisions.md](docs/01-tech-decisions.md) | 技术选型、锁定版本与 23 项核心架构决策（D1–D23） |
-| [docs/02-requirements.md](docs/02-requirements.md) | 需求规格说明书、12 条资金不变量、功能点总表与逐项验收标准 |
-| [docs/03-conventions.md](docs/03-conventions.md) | 全局约定：单号前缀、金额/手续费、时间、错误码、三层幂等、配置项 |
 | [docs/05-api.md](docs/05-api.md) | 对外商户接口、HMAC-SHA256 双向签名规范与测试向量、管理与模拟渠道接口 |
-| [docs/06-flows.md](docs/06-flows.md) | 状态机、泳道图与控制流图（支付、退款、转账、补偿、对账） |
 | [docs/database.md](docs/database.md) | 5 个 MySQL schema 完整表结构、约束与索引说明 |
 | [docs/perf-report.md](docs/perf-report.md) | M6 基线压测（S1–S7）、6 条链路分阶段耗时、GW-08 单开关对比与四阶段干净库演进报告 |
-| [docs/interview-notes.md](docs/interview-notes.md) | 逐功能点踩坑实录 + 12 个核心支付后端面试高频问题与代码/实测锚点 |
-| [docs/reports/README.md](docs/reports/README.md) | 87 份逐功能点自包含技术报告索引 |
 
 ---
 
@@ -355,4 +349,4 @@ pay-system/
 3. **单节点 Kafka**：本地 compose 使用单节点 KRaft Kafka（副本数 1、3 分区），生产环境需切换 3+ 节点集群与 `min.insync.replicas >= 2`。
 4. **双账户分片默认共享 MySQL 实例**：逻辑上 `pay_account_0` 与 `pay_account_1` 使用独立连接池并受单事务单分片约束，但默认共处同一本地 MySQL 容器（如 §3.2 实测所揭示的单机并行拐点）；迁移到独立物理分库只需修改 `ACCOUNT_DB_DSN_0` 与 `ACCOUNT_DB_DSN_1`，无需改代码。
 5. **商户缓存失效窗口**：开启 `GW_CREDENTIAL_CACHE_TTL=60s` 与 `MERCHANT_CONFIG_CACHE_TTL=60s` 后，商户停用（`DISABLED`）或密钥轮换最长延迟 60 秒在网关/业务侧生效；商户费率不进缓存，确保新费率按生效时间即时生效。
-6. **M7/M8 范围取舍与后续演进方向**：当前已完整交付三条核心资金链路、内外对账、`GW-08` / `OPT-03` / `OPT-04` 四阶段干净库实测对比与全量核验；更高吞吐量级下的**批量记账合并提交（`OPT-02`）**、**平台账户缓冲入账（`OPT-05`）**、跨日账单挂账与人工调账、以及独立物理分库全开复测，已作为清晰定义的演进方向记录在 [docs/interview-notes.md](docs/interview-notes.md) 与 [docs/02-requirements.md](docs/02-requirements.md) 中。
+6. **后续演进方向**：当前已完整交付三条核心资金链路、内外对账、`GW-08` / `OPT-03` / `OPT-04` 四阶段干净库实测对比与全量核验；更高吞吐量级下可继续演进**批量记账合并提交（`OPT-02`）**、**平台账户缓冲入账（`OPT-05`）**、**有界 L1 + 共享 Redis L2 凭证缓存**、跨日账单挂账与人工调账，以及独立物理分库压测。

@@ -20,3 +20,12 @@ deploy/.env
 .idea/
 .vscode/
 .DS_Store
+
+# 本地工作流配置与过程/个人笔记文档（远端仅保留核心工程文档）
+/.opencode/
+/AGENTS.md
+/PROJECT_GOALS.md
+/docs/*
+!/docs/05-api.md
+!/docs/database.md
+!/docs/perf-report.md
