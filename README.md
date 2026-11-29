@@ -5,9 +5,9 @@
 [![MySQL](https://img.shields.io/badge/MySQL-8.4.11%20(2%20Shards)-4479A1?logo=mysql)](docs/database.md)
 [![Kafka](https://img.shields.io/badge/Kafka-4.3.1%20KRaft-231F20?logo=apachekafka)](deploy/docker-compose.yml)
 
-**pay-system** 是一个用 Go 编写的 **B 端聚合支付与平台资金清结算中台**（对标电商 / 本地生活 / SaaS 平台背后的商户支付与账务中台，如美团/有赞/Stripe Connect 的核心交易与清结算后端），聚焦**支付收款、原路退款、商户间转账（同分片 / 跨分片 TCC）**三条资金链路的**强一致性设计**与**数据驱动性能优化**。
+**pay-system** 是一个用 Go 编写的 **B 端聚合支付与平台资金清结算中台 Demo**（面向工程实践与分布式架构演示，模拟电商 / 本地生活 / SaaS 平台背后的商户支付与账务中台，如美团/有赞/Stripe Connect 的核心交易与清结算后端），聚焦**支付收款、原路退款、商户间转账（同分片 / 跨分片 TCC）**三条资金链路的**强一致性设计**与**数据驱动性能优化**。
 
-**业务角色定位**：本系统位于**入驻商户系统**（对应 `merchant-demo` / `paycli`，如平台内入驻商家）与**上游支付渠道**（对应 `channel-mock`，模拟微信支付/支付宝）之间，统一负责替入驻商户完成聚合收单、按费率抽佣分润（`MERCHANT_SETTLE` / `FEE_INCOME` / `CHANNEL_RECEIVABLE`）、原路退款资金冻结防垫资、生态内商户间分账划转（同分片 / 跨分片 TCC），以及次日内外部自动对账闭环。
+**业务定位与 Demo 边界**：本系统作为**非生产用途的工程实践 Demo**，位于**入驻商户系统**（`merchant-demo` / `paycli`）与**模拟上游支付渠道**（`channel-mock`，模拟微信支付/支付宝）之间，完整演示聚合收单、按费率抽佣分润（`MERCHANT_SETTLE` / `FEE_INCOME` / `CHANNEL_RECEIVABLE`）、原路退款资金冻结防垫资、生态内商户间分账划转（同分片 / 跨分片 TCC）以及次日内外部自动对账闭环；刻意剥离了真实生产所需的 C 端收银台、银行真实资金通道、合规风控/实名认证与 TLS/RBAC 体系（详见 [§7 已知限制与工程取舍](#7-已知限制与工程取舍)）。
 
 > **60 秒速览**
 > - **技术栈**：Go 1.27 + CloudWeGo（Hertz v0.10.6 / Kitex v0.16.3 + Thrift）+ MySQL 8.4.11（双账户分片 + `sqlx` 手写 SQL）+ Redis 8.10.2 + Apache Kafka 4.3.1（KRaft / `franz-go`）+ OpenTelemetry / Jaeger 2.22.0 + Prometheus v3.15.0。
